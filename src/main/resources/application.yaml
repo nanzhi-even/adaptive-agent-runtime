@@ -1,0 +1,4 @@
+agent:
+  model:
+    name: deepseek-flash
+    base-url: https://api.deepseek.com
