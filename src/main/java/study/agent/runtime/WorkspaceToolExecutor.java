@@ -10,6 +10,10 @@ import java.util.stream.Collectors;
 public class WorkspaceToolExecutor implements ToolExecutor {
     private final Path root;
 
+    public Path getRoot(){
+        return root;
+    }
+
     public WorkspaceToolExecutor(Path workspace) throws IOException {
         this.root = workspace.toRealPath();
         if (!Files.isDirectory(root)) {

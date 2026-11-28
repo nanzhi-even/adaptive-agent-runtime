@@ -1,35 +1,84 @@
 package study.agent.runtime;
 
+
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+
+import static study.agent.runtime.AgentState.Status.READY_FOR_MODEL;
 
 public final class AgentRuntime {
     private final ModelGateway model;
     private final ToolExecutor tools;
+
+
+    @FunctionalInterface
+    private interface CheckpointListener {
+        void accept(List<AgentMessage> history, int modelCallsUsed, AgentState.Status status);
+    }
+
 
     public AgentRuntime(ModelGateway model, ToolExecutor tools) {
         this.model = model;
         this.tools = tools;
     }
 
+
     public String run(String goal, int maxModelCalls) {
+        List<AgentMessage> history = new ArrayList<>();
+        history.add(new AgentMessage.User(goal));
+        return runLoop(history, 0, maxModelCalls, (agentMessages,num, status)->{
+
+        });
+    }
+
+    public String resume(AgentState state) {
+        return resume(state, ignored -> {});
+    }
+
+    public String resume(AgentState state, Consumer<AgentState> onCheckpoint) {
+        if (state.status() != READY_FOR_MODEL) {
+            throw new IllegalStateException("Task is not ready for a model call: " + state.status());
+        }
+        return runLoop(new ArrayList<>(state.history()),
+                state.modelCallsUsed(), state.maxModelCalls(),
+                (messages, used, status) -> {
+                    AgentState checkpoint = new AgentState(
+                            state.taskId(),
+                            state.workspace(),
+                            messages,
+                            used,
+                            state.maxModelCalls(),
+                            status
+                    );
+                    // 2. 交给调用方（例如测试时的 checkpoints::add，或者后续的文件保存）
+                    onCheckpoint.accept(checkpoint);
+                }
+                );
+    }
+
+    private String runLoop(List<AgentMessage> history, int modelCallsUsed, int maxModelCalls, CheckpointListener afterToolBatch) {
         if (maxModelCalls < 1) {
             throw new IllegalArgumentException("maxModelCalls must be positive");
         }
-        List<AgentMessage> history = new ArrayList<>();
-        history.add(new AgentMessage.User(goal));
+        if (modelCallsUsed < 0 || modelCallsUsed > maxModelCalls) {
+            throw new IllegalArgumentException("modelCallsUsed must be between zero and maxModelCalls");
+        }
 
-        for (int turn = 1; turn <= maxModelCalls; turn++) {
+        while (modelCallsUsed < maxModelCalls) {
             AgentMessage.Assistant reply = model.generate(List.copyOf(history));
+            modelCallsUsed++;
             history.add(reply);
             if (reply.toolCalls().isEmpty()) {
                 String text = reply.text();
                 if (text == null || text.isBlank()) {
                     throw new IllegalStateException("Model returned an empty answer");
                 }
+                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.COMPLETED);
                 return text;
             }
-            if (turn == maxModelCalls) {
+            if (modelCallsUsed == maxModelCalls) {
+                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.BUDGET_EXHAUSTED);
                 break;
             }
             for (ToolCall call : reply.toolCalls()) {
@@ -39,6 +88,7 @@ public final class AgentRuntime {
                 };
                 history.add(new AgentMessage.Tool(call.id(), content));
             }
+            afterToolBatch.accept(List.copyOf(history), modelCallsUsed, READY_FOR_MODEL);
         }
         throw new IllegalStateException("Model call budget exhausted: " + maxModelCalls);
     }

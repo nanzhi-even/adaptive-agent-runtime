@@ -1,10 +1,10 @@
 package study.agent.runtime;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.Properties;
+import java.util.*;
 
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.deepseek.DeepSeekChatModel;
@@ -43,11 +43,61 @@ public class AgentCli {
 
         Path workspace = Path.of(args[0]);
         String goal = args[1];
-        ToolExecutor tools = new WorkspaceToolExecutor(workspace);
+        Path checkpointDir = Path.of(
+                System.getProperty("user.home"),
+                ".adaptive-agent-runtime",
+                "checkpoints"
+        );
+        FileCheckpointerStore store = new FileCheckpointerStore(checkpointDir);
+        AgentState state;
+        if ("resume".equals(args[0])) {
+            UUID uuid = UUID.fromString(args[1]);
+            Optional<AgentState> loaded = store.load(uuid);
+            if (loaded.isEmpty()) {
+                System.err.println("找不到任务: " + uuid);
+                return;
+            }
+            state = loaded.get();
+            if (state.status().equals(AgentState.Status.COMPLETED)) {
+                if (!state.history().isEmpty() && state.history().getLast() instanceof AgentMessage.Assistant reply) {
+                    System.out.println(reply.text());
+                    return;
+                } else {
+                    System.out.println("已完成快照缺少最终答案");
+                    return;
+                }
+            }
+            else if (state.status().equals(AgentState.Status.BUDGET_EXHAUSTED)) {
+                System.out.println("预算耗尽");
+                return;
+            }
+        }  else {
+            List<AgentMessage> history = new ArrayList<>();
+            history.add(new AgentMessage.User(goal));
+            state = new AgentState(
+                    UUID.randomUUID(),
+                    workspace.toRealPath().toString(),
+                    history,
+                    0,
+                    8,
+                    AgentState.Status.READY_FOR_MODEL
+            );
+            store.save(state);
+            System.out.println(state.taskId());
+        }
+        ToolExecutor tools = new WorkspaceToolExecutor(Path.of(state.workspace()));
         ModelGateway modelGateway = new SpringAiModelGateway(createChatModel(callbacks));
         AgentRuntime runtime = new AgentRuntime(modelGateway, tools);
 
-        System.out.println(runtime.run(goal, 8));
+        System.out.println(runtime.resume(state, (agentstate)->{
+                    try {
+                        store.save(agentstate);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                }
+            )
+        );
     }
 
     private static ChatModel createChatModel(List<ToolCallback> callbacks) throws IOException {
