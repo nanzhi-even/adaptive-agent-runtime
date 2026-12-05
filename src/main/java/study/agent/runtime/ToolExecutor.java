@@ -1,8 +1,10 @@
 package study.agent.runtime;
 
-import java.nio.file.Path;
 
 @FunctionalInterface
 public interface ToolExecutor {
     ToolResult execute(ToolCall call);
+    default boolean hasSideEffect(ToolCall call){
+        return false;
+    }
 }

@@ -20,6 +20,7 @@ public record AgentState(
     public enum Status {
         READY_FOR_MODEL,
         COMPLETED,
-        BUDGET_EXHAUSTED
+        BUDGET_EXHAUSTED,
+        SIDE_EFFECT_PENDING
     }
 }

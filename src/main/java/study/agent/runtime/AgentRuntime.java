@@ -27,13 +27,18 @@ public final class AgentRuntime {
     public String run(String goal, int maxModelCalls) {
         List<AgentMessage> history = new ArrayList<>();
         history.add(new AgentMessage.User(goal));
-        return runLoop(history, 0, maxModelCalls, (agentMessages,num, status)->{
-
-        });
+        return runLoop(history, 0, maxModelCalls,
+                (messages, used, status) -> requireCheckpointForSideEffect(status));
     }
 
     public String resume(AgentState state) {
-        return resume(state, ignored -> {});
+        return resume(state, checkpoint -> requireCheckpointForSideEffect(checkpoint.status()));
+    }
+
+    private static void requireCheckpointForSideEffect(AgentState.Status status) {
+        if (status == AgentState.Status.SIDE_EFFECT_PENDING) {
+            throw new IllegalStateException("副作用工具需要持久化快照");
+        }
     }
 
     public String resume(AgentState state, Consumer<AgentState> onCheckpoint) {
@@ -56,6 +61,7 @@ public final class AgentRuntime {
                 }
                 );
     }
+
 
     private String runLoop(List<AgentMessage> history, int modelCallsUsed, int maxModelCalls, CheckpointListener afterToolBatch) {
         if (maxModelCalls < 1) {
@@ -80,6 +86,11 @@ public final class AgentRuntime {
             if (modelCallsUsed == maxModelCalls) {
                 afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.BUDGET_EXHAUSTED);
                 break;
+            }
+            // 本批包含副作用 → 先保存 SIDE_EFFECT_PENDING
+            boolean hasSideEffect = reply.toolCalls().stream().anyMatch(tools::hasSideEffect);
+            if (hasSideEffect) {
+                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.SIDE_EFFECT_PENDING);
             }
             for (ToolCall call : reply.toolCalls()) {
                 String content = switch (tools.execute(call)) {
