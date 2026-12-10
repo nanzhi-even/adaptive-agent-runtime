@@ -21,6 +21,8 @@ public record AgentState(
         READY_FOR_MODEL,
         COMPLETED,
         BUDGET_EXHAUSTED,
-        SIDE_EFFECT_PENDING
+        SIDE_EFFECT_PENDING,
+        FAILED,
+        ABANDONED
     }
 }

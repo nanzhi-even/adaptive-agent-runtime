@@ -1,4 +1,4 @@
-package study.agent.runtime;
+package study.agent.runtime.audit;
 
 import java.util.UUID;
 
@@ -8,6 +8,6 @@ public record ToolAuditEvent(
         String toolName,
         long durationMs,
         boolean success,
-        ToolResult.ErrorCode errorCode
+        String errorCode
 ) {
 }

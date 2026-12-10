@@ -75,7 +75,7 @@
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
-                                    <mainClass>study.agent.runtime.AgentCli</mainClass>
+                                    <mainClass>study.agent.runtime.cli.AgentCli</mainClass>
                                 </transformer>
                             </transformers>
                         </configuration>

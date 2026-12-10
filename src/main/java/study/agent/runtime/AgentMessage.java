@@ -1,5 +1,7 @@
 package study.agent.runtime;
 
+import study.agent.runtime.tool.ToolCall;
+
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 
