@@ -9,20 +9,19 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.stream.Collectors;
 
 public class WorkspaceToolExecutor implements ToolExecutor {
     private static final String FILE_NOT_FOUND = "FILE_NOT_FOUND";
     private static final String FILE_TOO_LARGE = "FILE_TOO_LARGE";
-    private static final String WRITE_NOT_ALLOWED = "WRITE_NOT_ALLOWED";
     private static final String INVALID_ARGUMENT = "INVALID_ARGUMENT";
     private static final String ACCESS_DENIED = "ACCESS_DENIED";
-    private static final String IO_ERROR = "IO_ERROR";
 
     private final Path root;
-    private final boolean allowWrite;
 
     public Path getRoot(){
         return root;
@@ -30,15 +29,6 @@ public class WorkspaceToolExecutor implements ToolExecutor {
 
     public WorkspaceToolExecutor(Path workspace) throws IOException {
         this.root = workspace.toRealPath();
-        allowWrite = false;
-        if (!Files.isDirectory(root)) {
-            throw new IllegalArgumentException("工作区必须是目录");
-        }
-    }
-
-    public WorkspaceToolExecutor(Path workspace, boolean allowWrite) throws IOException {
-        this.root = workspace.toRealPath();
-        this.allowWrite = allowWrite;
         if (!Files.isDirectory(root)) {
             throw new IllegalArgumentException("工作区必须是目录");
         }
@@ -48,32 +38,28 @@ public class WorkspaceToolExecutor implements ToolExecutor {
     public ToolResult execute(ToolCall call) {
         String path = call.arguments().get("path");
 
-        // write_file 由 writeFiles 自行返回 ToolResult
-        if ("write_file".equals(call.name())) {
-            return writeFiles(path, call.arguments().get("content"));
-        }
-
         try {
             return switch (call.name()) {
                 case "read_file"  -> readFile(path);
                 case "list_files" -> listFiles(resolveInsideWorkspace(path));
+                case "write_file" -> writeFile(path, call.arguments().get("content"));
                 default -> throw new IllegalArgumentException("未知工具 " + call.name());
             };
         } catch (NoSuchFileException e) {
             return new ToolResult.Failure(FILE_NOT_FOUND, "找不到工作区路径 " + path);
+        } catch (SecurityException e) {
+            return new ToolResult.Failure(ACCESS_DENIED, e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return new ToolResult.Failure(INVALID_ARGUMENT, e.getMessage());
         } catch (IOException e) {
-            throw new UncheckedIOException("读取工作区文件失败", e);
+            return new ToolResult.Failure("IO_ERROR", "无法访问工作区路径 " + path);
         }
     }
 
     private ToolResult readFile(String relativePath) throws IOException {
-        Path path;
-        try {
-            path = resolveInsideWorkspace(relativePath);
-        } catch (IllegalArgumentException e) {
-            return new ToolResult.Failure(INVALID_ARGUMENT, e.getMessage());
-        } catch (SecurityException e) {
-            return new ToolResult.Failure(ACCESS_DENIED, e.getMessage());
+        Path path = resolveInsideWorkspace(relativePath);
+        if (!Files.isRegularFile(path)) {
+            return new ToolResult.Failure(INVALID_ARGUMENT, "目标不是普通文件");
         }
 
         int maxBytes = 64 * 1024;
@@ -107,34 +93,23 @@ public class WorkspaceToolExecutor implements ToolExecutor {
         }
     }
 
-    private ToolResult writeFiles(String relativePath,String content){
-        // 1. 先检查权限
-        if (!allowWrite) {
-            return new ToolResult.Failure(WRITE_NOT_ALLOWED, "未授权写入");
-        }
-        // 2. 缺少 content → 失败（但 "" 允许写入）
+    private ToolResult writeFile(String relativePath, String content) throws IOException {
         if (content == null) {
             return new ToolResult.Failure(INVALID_ARGUMENT, "缺少 content 参数");
         }
-        // 3. 解析路径 & 写入
-        try {
-            Path path = resolveInsideWorkspace(relativePath);
-            if (!Files.isRegularFile(path)) {
-                return new ToolResult.Failure(INVALID_ARGUMENT, "目标不是普通文件");
-            }
-            Files.writeString(path, content);
-            return new ToolResult.Success("写入成功");
-        } catch (NoSuchFileException e) {
-            return new ToolResult.Failure(FILE_NOT_FOUND, "找不到文件: " + relativePath);
-        } catch (SecurityException e) {
-            return new ToolResult.Failure(ACCESS_DENIED, e.getMessage());
-        } catch (IOException e) {
-            return new ToolResult.Failure(IO_ERROR, "写入失败: " + e.getMessage());
-        } catch (IllegalArgumentException e) {
-            // 覆盖：path 为 null/空白 → IllegalArgumentException
-            //       path 含非法字符(bad|name) → InvalidPathException (子类)
-            return new ToolResult.Failure(INVALID_ARGUMENT, e.getMessage());
+
+        Path path = resolveInsideWorkspace(relativePath);
+        if (!Files.isRegularFile(path)) {
+            return new ToolResult.Failure(INVALID_ARGUMENT, "目标不是普通文件");
         }
+
+        try {
+            Files.writeString(path, content, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS);
+        } catch (IOException e) {
+            throw new UncheckedIOException("无法确认文件写入结果", e);
+        }
+        return new ToolResult.Success("写入成功");
     }
 
     private Path resolveInsideWorkspace(String input) throws IOException {

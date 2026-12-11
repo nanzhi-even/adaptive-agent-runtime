@@ -77,7 +77,7 @@ public final class AgentRuntime {
 
 
     private String runLoop(UUID taskId, List<AgentMessage> history, int modelCallsUsed, int maxModelCalls,
-                           CheckpointListener afterToolBatch) {
+                           CheckpointListener checkpoint) {
         if (maxModelCalls < 1) {
             throw new IllegalArgumentException("maxModelCalls must be positive");
         }
@@ -104,26 +104,24 @@ public final class AgentRuntime {
                 if (text == null || text.isBlank()) {
                     throw new IllegalStateException("Model returned an empty answer");
                 }
-                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.COMPLETED);
+                checkpoint.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.COMPLETED);
                 return text;
             }
             if (modelCallsUsed == maxModelCalls) {
-                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.BUDGET_EXHAUSTED);
+                checkpoint.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.BUDGET_EXHAUSTED);
                 break;
             }
-            // 本批包含副作用 → 先保存 SIDE_EFFECT_PENDING
-            boolean hasSideEffect = reply.toolCalls().stream().anyMatch(tools::hasSideEffect);
-            if (hasSideEffect) {
-                afterToolBatch.accept(List.copyOf(history), modelCallsUsed, AgentState.Status.SIDE_EFFECT_PENDING);
-            }
+            int used = modelCallsUsed;
+            Runnable beforeSideEffect = () -> checkpoint.accept(
+                    List.copyOf(history), used, AgentState.Status.SIDE_EFFECT_PENDING);
             for (ToolCall call : reply.toolCalls()) {
-                String content = switch (tools.execute(call)) {
+                String content = switch (tools.execute(call, beforeSideEffect)) {
                     case ToolResult.Success success -> success.output();
                     case ToolResult.Failure failure -> failure.code() + ": " + failure.message();
                 };
                 history.add(new AgentMessage.Tool(call.id(), content));
             }
-            afterToolBatch.accept(List.copyOf(history), modelCallsUsed, READY_FOR_MODEL);
+            checkpoint.accept(List.copyOf(history), modelCallsUsed, READY_FOR_MODEL);
         }
         throw new IllegalStateException("Model call budget exhausted: " + maxModelCalls);
     }

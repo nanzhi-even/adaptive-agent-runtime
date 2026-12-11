@@ -4,11 +4,20 @@ import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.transport.StdioServerTransportProvider;
 import io.modelcontextprotocol.spec.McpSchema;
+import study.agent.runtime.tool.ToolSpec;
 
 import java.util.Map;
 import java.util.List;
 
 public class ProjectRuleMcpServer {
+    public static final ToolSpec TOOL = new ToolSpec("get_project_rule", "查询内置 MCP 项目规则，主题为 commit。", """
+            {
+              "type": "object",
+              "properties": {"topic": {"type": "string"}},
+              "required": ["topic"],
+              "additionalProperties": false
+            }
+            """);
     private static final Map<String, String> RULES =
             Map.of("commit", "提交说明要写清变更目的，规则编号 MAPLE-47");
 
@@ -18,15 +27,8 @@ public class ProjectRuleMcpServer {
         var mapper = McpJsonDefaults.getMapper();
         var transport = new StdioServerTransportProvider(mapper, System.in, protocolOut);
 
-        var tool = McpSchema.Tool.builder("get_project_rule", mapper, """
-                {
-                  "type": "object",
-                  "properties": {"topic": {"type": "string"}},
-                  "required": ["topic"],
-                  "additionalProperties": false
-                }
-                """)
-                .description("查询项目规则。示例主题为 commit。")
+        var tool = McpSchema.Tool.builder(TOOL.name(), mapper, TOOL.inputSchema())
+                .description(TOOL.description())
                 .build();
 
         McpServer.sync(transport)

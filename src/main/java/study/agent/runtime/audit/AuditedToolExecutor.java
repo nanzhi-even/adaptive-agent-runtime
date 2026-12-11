@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public final class AuditedToolExecutor implements ToolExecutor {
     private static final String EXECUTION_ERROR = "TOOL_EXECUTION_ERROR";
@@ -25,10 +26,19 @@ public final class AuditedToolExecutor implements ToolExecutor {
 
     @Override
     public ToolResult execute(ToolCall call) {
+        return audit(call, () -> delegate.execute(call));
+    }
+
+    @Override
+    public ToolResult execute(ToolCall call, Runnable beforeSideEffect) {
+        return audit(call, () -> delegate.execute(call, beforeSideEffect));
+    }
+
+    private ToolResult audit(ToolCall call, Supplier<ToolResult> action) {
         long started = System.nanoTime();
         ToolResult result;
         try {
-            result = delegate.execute(call);
+            result = action.get();
         } catch (RuntimeException failure) {
             record(call, started, false, EXECUTION_ERROR);
             throw failure;
@@ -38,11 +48,6 @@ public final class AuditedToolExecutor implements ToolExecutor {
             case ToolResult.Failure failure -> record(call, started, false, failure.code());
         }
         return result;
-    }
-
-    @Override
-    public boolean hasSideEffect(ToolCall call) {
-        return delegate.hasSideEffect(call);
     }
 
     private void record(ToolCall call, long started, boolean success, String errorCode) {

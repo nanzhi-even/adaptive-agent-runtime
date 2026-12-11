@@ -7,6 +7,7 @@ import io.modelcontextprotocol.client.transport.StdioClientTransport;
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.spec.McpSchema;
 
+import java.io.File;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
@@ -21,7 +22,8 @@ public final class LocalMcpClient implements AutoCloseable {
     }
 
     private static McpSyncClient create() {
-        String javaExe = Path.of(System.getProperty("java.home"), "bin", "java.exe").toString();
+        String launcher = File.separatorChar == '\\' ? "java.exe" : "java";
+        String javaExe = Path.of(System.getProperty("java.home"), "bin", launcher).toString();
         var parameters = ServerParameters.builder(javaExe)
                 .args("-cp", System.getProperty("java.class.path"),
                         ProjectRuleMcpServer.class.getName())
@@ -33,16 +35,12 @@ public final class LocalMcpClient implements AutoCloseable {
                 .build();
     }
 
-    public static LocalMcpClient open(boolean enabled) {
-        return open(enabled, LocalMcpClient::create);
+    public static LocalMcpClient open() {
+        return open(LocalMcpClient::create);
     }
 
-    static LocalMcpClient open(boolean enabled, Supplier<McpSyncClient> clientFactory) {
-        LocalMcpClient resource = new LocalMcpClient(enabled ? clientFactory.get() : null);
-        if (!enabled) {
-            return resource;
-        }
-
+    static LocalMcpClient open(Supplier<McpSyncClient> clientFactory) {
+        LocalMcpClient resource = new LocalMcpClient(clientFactory.get());
         try {
             resource.mcpSyncClient.initialize();
             return resource;
@@ -53,13 +51,13 @@ public final class LocalMcpClient implements AutoCloseable {
         }
     }
 
-    public McpSyncClient clientOrNull() {
+    public McpSyncClient client() {
         return mcpSyncClient;
     }
 
     @Override
     public void close() {
-        if (closed || mcpSyncClient == null) {
+        if (closed) {
             return;
         }
         closed = true;
@@ -70,8 +68,8 @@ public final class LocalMcpClient implements AutoCloseable {
     }
 
     public static void main(String[] args) {
-        try (var resource = open(true)) {
-            var client = resource.clientOrNull();
+        try (var resource = open()) {
+            var client = resource.client();
             System.out.println(client.listTools().tools().stream()
                     .map(McpSchema.Tool::name)
                     .toList());

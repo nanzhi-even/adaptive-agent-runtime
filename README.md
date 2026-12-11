@@ -1,6 +1,6 @@
 # Adaptive Agent Runtime
 
-这是一个记录 Agent 研究与学习过程的项目。当前实现了一个面向本地项目的 **Java 命令行 Agent**。你可以打开只读会话连续追问，也可以用单任务入口处理独立目标。单任务支持按需启用文件写入、预设命令和本地 MCP。
+这是一个记录 Agent 研究与学习过程的项目。当前实现了一个面向本地项目的 **Java 命令行 Agent**。你可以在同一会话里阅读代码、追问实现细节，并逐次授权文件写入、预设命令和内置 MCP 调用。
 
 这个项目想弄清楚，一个 Agent 怎样把模型的下一步决策变成真正的工具操作，以及怎样把执行结果交回模型。Spring AI 负责调用 DeepSeek 和适配消息，Java 运行时负责工具执行、模型调用预算与进度保存。会话层负责多轮历史、活动轮恢复和归档。
 
@@ -10,8 +10,8 @@
 - 按需执行 `list_files` 和 `read_file`，列出目录的直接子项或读取 UTF-8 文本。文件访问范围是启动时指定的工作区。
 - 将文件不存在、参数无效等可预期的失败回传给模型，模型可以在同一轮修正工具参数。
 - 开启多轮会话时，每轮最多调用模型八次。达到请求大小上限时，按完整轮次选取历史并保留本轮消息。
-- 将会话和任务进度保存到本地。重启后可以用会话 ID 续聊，或者用任务 ID 恢复独立任务。
-- 按任务开启文件写入、预设命令和本地 MCP 工具。工具调用的结果和耗时会写入本地审计记录。
+- 将会话历史和轮次进度保存到本地。重启后使用会话 ID 续聊，并从保存的进度恢复活动轮次。
+- 在工作区内写入已有文件，在隔离环境中执行预设命令，或查询内置 MCP 项目规则。终端会在这些操作前请求授权。
 
 ## 快速开始
 
@@ -27,60 +27,37 @@ api_key =
 mvn package
 ```
 
-下面的例子把本仓库的 Java 源码目录作为工作区，可以直接用来体验代码阅读。
-
-### Windows PowerShell
+在 Windows PowerShell 中运行以下命令，以本仓库的 Java 源码目录为工作区开启会话。
 
 ```powershell
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar 'src/main/java/study/agent/runtime' '请先列出文件，再读取负责执行循环的类，说明它在什么条件下停止。'
-```
-
-### 多轮会话
-
-```powershell
 java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar chat 'src/main/java/study/agent/runtime'
 ```
 
-输入第一条消息后，终端会显示会话 ID。可以继续追问，输入 `/exit` 退出。重新打开终端后，从仓库根目录执行下面的命令，并替换示例 ID。
+可以输入「先列出文件，再阅读执行循环的类，说明它在什么条件下停止」。输入第一条消息后，终端会显示会话 ID。可以继续追问，输入 `/exit` 退出。重新打开终端后，从仓库根目录执行下面的命令，并替换示例 ID。
 
 ```powershell
 java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar chat --session '00000000-0000-0000-0000-000000000000'
 ```
 
-会话使用创建时的工作区。退出前保存的会话历史可以继续使用，运行中保存的活动轮会在重开时先恢复。同一会话同一时刻执行一轮。会话文件保存在用户目录的 `.adaptive-agent-runtime/sessions`，活动轮快照保存在 `checkpoints/sessions`。
+### 工具授权与隔离
 
-### 按任务启用工具
-
-| 参数 | 开启的能力 |
+| 工具 | 执行方式 |
 | --- | --- |
-| `--allow-write` | 使用 `write_file` 修改工作区里已有的普通文件。 |
-| `--allow-command` | 使用 `run_command` 执行预设的 `java_version`，或在 Maven 位于 `PATH` 时执行 `maven_test`。 |
-| `--allow-mcp` | 启动内置的本地 stdio MCP 服务，使用 `get_project_rule` 查询项目规则。 |
+| `list_files`、`read_file` | 直接访问已选工作区内的目录和文本文件。 |
+| `write_file` | 用户批准后覆盖工作区里已有的普通文件。 |
+| `run_command` | 用户批准后在 Linux 沙箱中执行 `java_version` 或 `maven_test`。 |
+| `get_project_rule` | 用户批准后调用内置的本地 stdio MCP 服务，可查询 `commit` 主题。 |
 
-```powershell
-java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar --allow-mcp '.' '请查询 commit 主题的项目规则。'
-```
+终端会显示待授权的操作与参数。输入 `y` 只批准本次调用。拒绝会作为工具结果交回当前轮的模型。
 
-测试项目时可以同时启用写入和命令。把下面的路径换成你准备好的测试项目副本。Maven 会以当前用户权限运行项目构建和测试，请选择你信任的项目。
+Windows 上的命令沙箱使用默认 WSL 2 发行版中的系统 Java 和 Maven。`maven_test` 在临时工作区副本内离线运行，依赖和插件可以放在工作区的 `.mvn/repository`。沙箱无法启动时会拒绝执行命令。
 
-```powershell
-java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar --allow-write --allow-command 'D:/work/sample-project' '检查项目中的问题，做出最小修改，然后运行 Maven 测试并汇报结果。'
-```
+### 会话恢复
 
-两种入口都按任务 ID 保存工具审计和模型用量，目录分别是 `.adaptive-agent-runtime/audit` 和 `.adaptive-agent-runtime/model-usage`。
+同一会话同一时刻执行一轮。会话历史、轮次快照、工具审计和模型用量分别保存在用户目录下 `.adaptive-agent-runtime` 的 `sessions`、`checkpoints/sessions`、`audit` 和 `model-usage`。
 
-### 恢复任务
-
-新任务启动时会输出任务 ID。进程中断后，从仓库根目录运行以下命令，将示例 UUID 换成实际任务 ID。
-
-```powershell
-java '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' -jar target/adaptive-agent-runtime.jar resume '00000000-0000-0000-0000-000000000000'
-```
-
-快照保存在用户目录的 `.adaptive-agent-runtime/checkpoints` 下。恢复从最近保存的状态继续，已经写入快照的工具结果会随历史发给模型，并且沿用剩余轮数。已完成的任务直接显示保存的答案，已耗尽预算的任务直接输出「预算耗尽」。
-
-写入或命令所在的工具批次会先保存待确认状态。如果进程在该批次中中断，恢复时会提示先核对工作区，避免自动重放可能已经完成的操作。如需继续使用可选工具，请在恢复命令中显式启用对应参数。
+重开会话时，运行时从最近的检查点继续，沿用剩余的模型调用预算。写入或命令获批后，运行时在执行前先保存待核对状态。如果在保存工具结果前中断，重开会话会提示先核对工作区。核对后可输入 `/abandon <任务ID>` 结束该轮并继续对话。
 
 ## 执行流程
 
@@ -101,5 +78,5 @@ flowchart LR
 
 ## 后续方向
 
-- 为命令执行增加操作系统级隔离。
+- 收敛轮次结果与恢复状态的契约。
 - 在执行循环上探索动态规划和子任务委派。

@@ -1,7 +1,6 @@
 package study.agent.runtime.app;
 
 import study.agent.runtime.AgentMessage;
-import study.agent.runtime.AgentRuntime;
 import study.agent.runtime.AgentState;
 import study.agent.runtime.checkpoint.FileCheckpointerStore;
 import study.agent.runtime.session.SessionSnapshot;
@@ -20,22 +19,24 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 public final class SessionService {
     private static final Map<UUID, ReentrantLock> SESSION_LOCKS = new ConcurrentHashMap<>();
-    private final RuntimeFactory runtimeFactory;
+    private final TurnRunner turnRunner;
     private final int maxModelCalls;
     private final SessionStore store;
     private final Path sessionsDirectory;
     private final FileCheckpointerStore checkpointerStore;
 
-    public SessionService(RuntimeFactory runtimeFactory, int maxModelCalls, SessionStore store,
+    public SessionService(TurnRunner turnRunner, int maxModelCalls, SessionStore store,
                           Path sessionsDirectory, FileCheckpointerStore checkpointerStore) {
-        this.runtimeFactory = runtimeFactory;
+        this.turnRunner = turnRunner;
         this.maxModelCalls = maxModelCalls;
         this.store = store;
         this.sessionsDirectory = sessionsDirectory;
@@ -54,8 +55,8 @@ public final class SessionService {
         return withSessionLock(sessionId, () -> sendLocked(sessionId, input));
     }
 
-    public Optional<String> recoverCompletedTurn(UUID sessionId) throws IOException {
-        return withSessionLock(sessionId, () -> recoverCompletedTurnLocked(sessionId));
+    public Optional<String> recoverActiveTurn(UUID sessionId) throws IOException {
+        return withSessionLock(sessionId, () -> recoverActiveTurnLocked(sessionId));
     }
 
     private <T> T withSessionLock(UUID sessionId, LockedOperation<T> operation) throws IOException {
@@ -96,46 +97,53 @@ public final class SessionService {
         return beginTurn(session, input);
     }
 
-    private Optional<String> recoverCompletedTurnLocked(UUID sessionId) throws IOException {
+    private Optional<String> recoverActiveTurnLocked(UUID sessionId) throws IOException {
         var session = requireSession(sessionId);
         UUID taskId = session.activeTurnId();
         if (taskId == null) {
             return Optional.empty();
         }
 
+        var checkpoint = loadCheckpoint(session, taskId);
+        if (checkpoint.status() == AgentState.Status.READY_FOR_MODEL) {
+            return Optional.of(executeAndArchive(session, checkpoint));
+        }
+        if (checkpoint.status() == AgentState.Status.SIDE_EFFECT_PENDING) {
+            throw new IllegalStateException("上一次工具操作的结果待确认，请先人工核对工作区。任务 ID " + taskId);
+        }
+        return Optional.of(archiveAndAnswer(session, checkpoint));
+    }
+
+    private AgentState loadCheckpoint(SessionSnapshot session, UUID taskId) throws IOException {
         var checkpoint = checkpointerStore.load(taskId)
                 .orElseThrow(() -> new IOException("找不到活动轮快照，任务 ID " + taskId));
         if (!taskId.equals(checkpoint.taskId()) || session.workspace() == null
                 || !session.workspace().equals(checkpoint.workspace())) {
             throw new IOException("活动轮快照与会话不匹配，任务 ID " + taskId);
         }
-        if (checkpoint.status() == AgentState.Status.BUDGET_EXHAUSTED) {
-            archiveCompletedTurn(session, checkpoint);
-            return Optional.of("本轮预算耗尽");
-        }
-        if (checkpoint.status() == AgentState.Status.FAILED) {
-            archiveCompletedTurn(session, checkpoint);
-            return Optional.of("本轮执行失败");
-        }
-        if (checkpoint.status() == AgentState.Status.READY_FOR_MODEL) {
-            TurnResult result = executeTurn(session, checkpoint);
-            archiveCompletedTurn(session, result.completedTurn());
-            return Optional.of(result.answer());
-        }
-        if (checkpoint.status() == AgentState.Status.SIDE_EFFECT_PENDING) {
-            throw new IllegalStateException("上一次工具操作的结果待确认，请先人工核对工作区");
-        }
-        if (checkpoint.status() != AgentState.Status.COMPLETED) {
-            throw new IllegalStateException("该会话有未完成的轮次");
-        }
+        return checkpoint;
+    }
+
+    private String archiveAndAnswer(SessionSnapshot session, AgentState terminal) throws IOException {
+        String answer = switch (terminal.status()) {
+            case COMPLETED -> completedAnswer(terminal);
+            case BUDGET_EXHAUSTED -> "本轮预算耗尽";
+            case FAILED -> "本轮执行失败";
+            case ABANDONED -> "本轮已结束";
+            default -> throw new IllegalStateException("只能归档已结束的轮次");
+        };
+        archiveTurn(session, terminal);
+        return answer;
+    }
+
+    private String completedAnswer(AgentState checkpoint) throws IOException {
         if (checkpoint.history().isEmpty()
                 || !(checkpoint.history().getLast() instanceof AgentMessage.Assistant answer)
                 || answer.text() == null || answer.text().isBlank()
                 || answer.toolCalls() == null || !answer.toolCalls().isEmpty()) {
-            throw new IOException("活动轮快照缺少有效的最终答案，任务 ID " + taskId);
+            throw new IOException("活动轮快照缺少有效的最终答案，任务 ID " + checkpoint.taskId());
         }
-        archiveCompletedTurn(session, checkpoint);
-        return Optional.of(answer.text());
+        return answer.text();
     }
 
     private static FileLock tryAcquireFileLock(FileChannel channel) throws IOException {
@@ -192,94 +200,82 @@ public final class SessionService {
         );
 
         checkpointerStore.save(initialState);
-        store.save(new SessionSnapshot(snapshot.schemaVersion(), snapshot.sessionId(), initialState.taskId(),
-                snapshot.workspace(), snapshot.turns()));
-
-
-        TurnResult result = executeTurn(snapshot, initialState);
-        archiveCompletedTurn(snapshot, result.completedTurn());
-        return result.answer();
+        var active = new SessionSnapshot(snapshot.schemaVersion(), snapshot.sessionId(), initialState.taskId(),
+                snapshot.workspace(), snapshot.turns());
+        store.save(active);
+        return executeAndArchive(active, initialState);
     }
 
-    public void abandonPendingTurn(UUID sessionId, UUID expectedTaskId) throws IOException{
-        var checkpointer = checkpointerStore.load(expectedTaskId);
-        var session = store.load(sessionId);
-        if (checkpointer.isEmpty() || session.isEmpty()) return;
-        var pointer = checkpointer.get();
-        var snapshot = session.get();
+    public void abandonPendingTurn(UUID sessionId, UUID expectedTaskId) throws IOException {
+        withSessionLock(sessionId, () -> {
+            var session = requireSession(sessionId);
+            if (expectedTaskId == null || !expectedTaskId.equals(session.activeTurnId())) {
+                throw new IllegalArgumentException("任务 ID 与当前活动轮不匹配");
+            }
+            var checkpoint = loadCheckpoint(session, expectedTaskId);
+            if (checkpoint.status() != AgentState.Status.SIDE_EFFECT_PENDING) {
+                throw new IllegalStateException("当前活动轮未处于待核对状态");
+            }
+            archiveTurn(session, withStatus(checkpoint, AgentState.Status.ABANDONED));
+            return null;
+        });
+    }
 
-        if (snapshot.activeTurnId() != expectedTaskId)  return;
-
-        if (pointer.status() == AgentState.Status.SIDE_EFFECT_PENDING){
-            AgentState state = new AgentState(
-                    pointer.taskId(),
-                    pointer.workspace(),
-                    pointer.history(),
-                    pointer.modelCallsUsed(),
-                    pointer.maxModelCalls(),
-                    AgentState.Status.ABANDONED
-            );
-            archiveCompletedTurn(snapshot, state);
+    private void archiveTurn(SessionSnapshot session, AgentState terminal) throws IOException {
+        if (!terminal.taskId().equals(session.activeTurnId())) {
+            throw new IllegalStateException("归档任务与当前活动轮不匹配");
         }
-        archiveCompletedTurn(snapshot, pointer);
-    }
-
-    private void archiveCompletedTurn(SessionSnapshot session, AgentState completedTurn) throws IOException {
-        var completedTurns = new ArrayList<>(session.turns());
-        if (completedTurns.stream().noneMatch(turn -> completedTurn.taskId().equals(turn.taskId()))) {
-            completedTurns.add(completedTurn);
+        var archivedTurns = new ArrayList<>(session.turns());
+        if (archivedTurns.stream().noneMatch(turn -> terminal.taskId().equals(turn.taskId()))) {
+            archivedTurns.add(terminal);
         }
         store.save(new SessionSnapshot(session.schemaVersion(), session.sessionId(), null,
-                session.workspace(), completedTurns));
+                session.workspace(), archivedTurns));
     }
 
-    private TurnResult executeTurn(SessionSnapshot session, AgentState initialState) throws IOException {
-        List<AgentState> checkpoints = new ArrayList<>();
+    private String executeAndArchive(SessionSnapshot session, AgentState initialState) throws IOException {
+        var lastSaved = new AtomicReference<>(initialState);
         try {
-            AgentRuntime runtime = runtimeFactory.create(
-                    Path.of(initialState.workspace()), initialState.taskId(), session.turns());
-            String answer = runtime.resume(initialState, checkpoint -> {
-                AgentRuntime.requireCheckpointForSideEffect(checkpoint.status());
+            turnRunner.run(initialState, session.turns(), checkpoint -> {
                 try {
                     checkpointerStore.save(checkpoint);
                 } catch (IOException e) {
                     throw new CheckpointWriteException(e);
                 }
-                checkpoints.add(checkpoint);
+                lastSaved.set(checkpoint);
             });
-            // resume 返回答案前会先交出 COMPLETED 快照。
-            return new TurnResult(answer, checkpoints.getLast());
         } catch (CheckpointWriteException e) {
             throw e.getCause();
-        } catch (RuntimeException failure) {
-            AgentState lastSaved = checkpoints.isEmpty() ? initialState : checkpoints.getLast();
-            if (lastSaved.status() == AgentState.Status.BUDGET_EXHAUSTED) {
-                return new TurnResult("本轮预算耗尽", lastSaved);
-            }
-            if (Thread.currentThread().isInterrupted() || lastSaved.status() != AgentState.Status.READY_FOR_MODEL) {
+        } catch (IOException | RuntimeException failure) {
+            AgentState checkpoint = lastSaved.get();
+            if (checkpoint.status() != AgentState.Status.BUDGET_EXHAUSTED) {
+                if (!Thread.currentThread().isInterrupted()
+                        && checkpoint.status() == AgentState.Status.READY_FOR_MODEL) {
+                    recordFailure(session, checkpoint, failure);
+                }
                 throw failure;
             }
+        }
+        return archiveAndAnswer(session, lastSaved.get());
+    }
 
-            var failed = new AgentState(lastSaved.taskId(),
-                    lastSaved.workspace(),
-                    lastSaved.history(),
-                    lastSaved.modelCallsUsed(),
-                    lastSaved.maxModelCalls(),
-                    AgentState.Status.FAILED);
-            try {
-                checkpointerStore.save(failed);
-                archiveCompletedTurn(session, failed);
-            } catch (IOException saveFailure) {
-                saveFailure.addSuppressed(failure);
-                throw saveFailure;
-            }
-            throw failure;
+    private void recordFailure(SessionSnapshot session, AgentState checkpoint, Exception failure) throws IOException {
+        var failed = withStatus(checkpoint, AgentState.Status.FAILED);
+        try {
+            checkpointerStore.save(failed);
+            archiveTurn(session, failed);
+        } catch (IOException saveFailure) {
+            saveFailure.addSuppressed(failure);
+            throw saveFailure;
         }
     }
 
-    public record StartResult(UUID sessionId, String answer) {}
+    private static AgentState withStatus(AgentState state, AgentState.Status status) {
+        return new AgentState(state.taskId(), state.workspace(), state.history(),
+                state.modelCallsUsed(), state.maxModelCalls(), status);
+    }
 
-    private record TurnResult(String answer, AgentState completedTurn) {}
+    public record StartResult(UUID sessionId, String answer) {}
 
     public static final class SessionNotFoundException extends IllegalArgumentException {
         private SessionNotFoundException() {
@@ -299,7 +295,8 @@ public final class SessionService {
     }
 
     @FunctionalInterface
-    public interface RuntimeFactory {
-        AgentRuntime create(Path workspace, UUID taskId, List<AgentState> archivedTurns) throws IOException;
+    public interface TurnRunner {
+        void run(AgentState state, List<AgentState> archivedTurns, Consumer<AgentState> onCheckpoint)
+                throws IOException;
     }
 }

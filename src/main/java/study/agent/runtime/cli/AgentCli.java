@@ -1,117 +1,94 @@
 package study.agent.runtime.cli;
 
-import study.agent.runtime.app.LocalRuntimeFactory;
+import study.agent.runtime.app.LocalTurnRunner;
 import study.agent.runtime.app.SessionService;
-import study.agent.runtime.app.StandaloneTaskService;
 import study.agent.runtime.checkpoint.FileCheckpointerStore;
+import study.agent.runtime.model.DeepSeekModelFactory;
 import study.agent.runtime.session.FileSessionStore;
+import study.agent.runtime.tool.ToolCall;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 public final class AgentCli {
     private static final int MAX_MODEL_CALLS = 8;
 
-    record CliArgs(String target, String argument, boolean allowWrite, boolean allowCommand, boolean allowMcp) {}
+    record CliArgs(Path workspace, UUID sessionId) {}
 
     public static void main(String[] args) throws IOException {
-        Path dataDirectory = Path.of(System.getProperty("user.home"), ".adaptive-agent-runtime");
-        if (args.length > 0 && "chat".equals(args[0])) {
-            runChat(args, dataDirectory);
-            return;
-        }
-        Optional<CliArgs> parsed = parseArgs(args);
-        if (parsed.isEmpty()) {
+        CliArgs cliArgs;
+        try {
+            cliArgs = parseArgs(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println(chatErrorMessage(e));
             System.err.println("""
                     用法
-                      AgentCli chat <工作区> 或 chat --session <会话ID>
-                      AgentCli [--allow-write] [--allow-command] [--allow-mcp] <工作区目录> <任务文本>
-                      AgentCli [--allow-write] [--allow-command] [--allow-mcp] resume <任务ID>
+                      AgentCli chat <工作区>
+                      AgentCli chat --session <会话ID>
+                    会话命令
+                      /exit 退出
+                      /abandon <任务ID> 结束已核对的待确认轮次
                     """);
             return;
         }
 
-        CliArgs cliArgs = parsed.get();
-        var tasks = new StandaloneTaskService(new FileCheckpointerStore(dataDirectory.resolve("checkpoints")),
-                new LocalRuntimeFactory(dataDirectory), MAX_MODEL_CALLS);
-        UUID taskId;
-        if ("resume".equals(cliArgs.target())) {
-            taskId = UUID.fromString(cliArgs.argument());
-        } else {
-            taskId = tasks.create(Path.of(cliArgs.target()), cliArgs.argument());
-            System.out.println(taskId);
-        }
-        var answer = tasks.resume(taskId, cliArgs.allowWrite(), cliArgs.allowCommand(), cliArgs.allowMcp());
-        if (answer.isPresent()) {
-            System.out.println(answer.get());
-        } else {
-            System.err.println("找不到任务: " + taskId);
-        }
+        Path dataDirectory = Path.of(System.getProperty("user.home"), ".adaptive-agent-runtime");
+        Path sessionsDirectory = dataDirectory.resolve("sessions");
+        var input = new BufferedReader(new InputStreamReader(System.in));
+        var runner = new LocalTurnRunner(dataDirectory, DeepSeekModelFactory.lazy(),
+                (workspace, call) -> confirmTool(input, System.out, workspace, call));
+        var checkpoints = new FileCheckpointerStore(dataDirectory.resolve("checkpoints").resolve("sessions"));
+        var service = new SessionService(runner, MAX_MODEL_CALLS,
+                new FileSessionStore(sessionsDirectory), sessionsDirectory, checkpoints);
+
+        chatLoop(input, System.out, System.err, service, cliArgs.workspace(), cliArgs.sessionId());
     }
 
-    static Optional<CliArgs> parseArgs(String[] args) {
-        if (args == null) {
-            return Optional.empty();
+    static CliArgs parseArgs(String[] args) {
+        if (args.length == 0 || !"chat".equals(args[0])) {
+            throw new IllegalArgumentException("请使用 chat 打开或恢复会话");
         }
-        boolean allowWrite = false;
-        boolean allowCommand = false;
-        boolean allowMcp = false;
-        List<String> positional = new ArrayList<>();
-        for (String arg : args) {
-            if ("--allow-write".equals(arg)) {
-                allowWrite = true;
-            } else if ("--allow-command".equals(arg)) {
-                allowCommand = true;
-            } else if ("--allow-mcp".equals(arg)){
-                allowMcp = true;
-            }
-            else if (arg != null && arg.startsWith("--")) {
-                return Optional.empty();
-            } else {
-                positional.add(arg);
-            }
-        }
-        if (positional.size() != 2
-                || positional.get(0) == null || positional.get(0).isBlank()
-                || positional.get(1) == null || positional.get(1).isBlank()) {
-            return Optional.empty();
-        }
-        return Optional.of(new CliArgs(positional.get(0), positional.get(1), allowWrite, allowCommand, allowMcp));
-    }
-
-    private static void runChat(String[] args, Path dataDirectory) throws IOException {
-        Path workspace = null;
-        UUID sessionId = null;
 
         if (args.length == 3 && "--session".equals(args[1])) {
+            UUID sessionId;
             try {
                 sessionId = UUID.fromString(args[2]);
             } catch (IllegalArgumentException e) {
-                System.err.println("会话 ID 格式无效，请输入 UUID");
-                return;
+                throw new IllegalArgumentException("会话 ID 格式无效，请输入 UUID", e);
             }
-        } else if (args.length == 2 && !args[1].startsWith("--")) {
-            workspace = Path.of(args[1]);
-        } else {
-            System.err.println("用法：chat <工作区> 或 chat --session <会话ID>");
-            return;
+            return new CliArgs(null, sessionId);
         }
+        if (args.length == 2 && !args[1].isBlank() && !args[1].startsWith("--")) {
+            return new CliArgs(Path.of(args[1]), null);
+        }
+        throw new IllegalArgumentException("请提供工作区或要打开的会话 ID");
+    }
 
-        Path sessionsDirectory = dataDirectory.resolve("sessions");
-        var runtimes = new LocalRuntimeFactory(dataDirectory);
-        var checkpoints = new FileCheckpointerStore(dataDirectory.resolve("checkpoints").resolve("sessions"));
-        var service = new SessionService(runtimes::createForSession, MAX_MODEL_CALLS,
-                new FileSessionStore(sessionsDirectory), sessionsDirectory, checkpoints);
+    static boolean confirmTool(BufferedReader input, PrintStream output, Path workspace, ToolCall call) {
+        output.println("请求授权 " + call.name() + "，工作区 " + displayValue(workspace.toString()));
+        call.arguments().forEach((name, value) -> {
+            String text = String.valueOf(value);
+            if ("content".equals(name) && text.length() > 500) {
+                text = text.substring(0, 500) + "…（共 " + text.length() + " 个字符）";
+            }
+            output.println("  " + displayValue(name) + " = " + displayValue(text));
+        });
+        output.print("仅批准本次调用？输入 y 批准，其他输入拒绝 [y/N] ");
+        output.flush();
+        try {
+            String response = input.readLine();
+            return response != null && "y".equalsIgnoreCase(response.strip());
+        } catch (IOException e) {
+            return false;
+        }
+    }
 
-        var input = new BufferedReader(new InputStreamReader(System.in));
-        chatLoop(input, System.out, System.err, service, workspace, sessionId);
+    private static String displayValue(String value) {
+        return value.replaceAll("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]", " ");
     }
 
     static void chatLoop(BufferedReader input, PrintStream output, PrintStream error,
@@ -119,7 +96,7 @@ public final class AgentCli {
                          UUID sessionId) throws IOException {
         if (sessionId != null) {
             try {
-                service.recoverCompletedTurn(sessionId).ifPresent(output::println);
+                service.recoverActiveTurn(sessionId).ifPresent(output::println);
             } catch (SessionService.SessionNotFoundException e) {
                 error.println(chatErrorMessage(e));
                 return;
@@ -130,13 +107,23 @@ public final class AgentCli {
 
         String line;
         while ((line = input.readLine()) != null) {
-            if ("/exit".equals(line.strip())) {
+            String command = line.strip();
+            if ("/exit".equals(command)) {
                 break;
             }
-            if (line.isBlank()) {
+            if (command.isEmpty()) {
                 continue;
             }
             try {
+                if (command.equals("/abandon") || command.startsWith("/abandon ")) {
+                    if (sessionId == null) {
+                        throw new IllegalStateException("请先打开待核对轮所属的会话");
+                    }
+                    UUID taskId = UUID.fromString(command.substring("/abandon".length()).strip());
+                    service.abandonPendingTurn(sessionId, taskId);
+                    output.println("已结束待核对轮 " + taskId);
+                    continue;
+                }
                 if (sessionId == null) {
                     sessionId = service.createSession(workspace);
                     output.println("会话 ID：" + sessionId);

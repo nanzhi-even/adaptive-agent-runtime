@@ -12,6 +12,7 @@ public final class ToolRegistry {
 
     public enum ToolEffect {
         READ_ONLY,
+        APPROVAL_REQUIRED,
         SIDE_EFFECT
     }
 
